@@ -209,7 +209,17 @@ import { VocabularyService } from '../../services/vocabulary.service';
             <div class="card-body">
               @if (mode() === 'tone') {
                 <!-- ① 声調特訓モード: 表＝漢字＋意味 / 裏＝ピンイン＋音声 -->
-                <div class="primary-prompt hanzi-font">
+                <div
+                  class="primary-prompt hanzi-font copyable-prompt"
+                  (pointerdown)="onLongPressStart($event, card.word.hanzi)"
+                  (pointermove)="onLongPressMove($event)"
+                  (pointerup)="onLongPressEnd()"
+                  (pointerleave)="onLongPressEnd()"
+                  (pointercancel)="onLongPressEnd()"
+                  (contextmenu)="onPromptContextMenu($event)"
+                  (click)="onPromptClick($event)"
+                  title="長押しでコピー"
+                >
                   {{ card.word.hanzi }}
                 </div>
                 <div class="meaning-prompt">{{ card.word.meaning }}</div>
@@ -259,7 +269,17 @@ import { VocabularyService } from '../../services/vocabulary.service';
                 }
               } @else {
                 <!-- ② 音→概念モード: 表＝ピンイン＋音声 / 裏＝漢字＋意味 -->
-                <div class="primary-prompt pinyin-prompt">
+                <div
+                  class="primary-prompt pinyin-prompt copyable-prompt"
+                  (pointerdown)="onLongPressStart($event, card.word.pinyin)"
+                  (pointermove)="onLongPressMove($event)"
+                  (pointerup)="onLongPressEnd()"
+                  (pointerleave)="onLongPressEnd()"
+                  (pointercancel)="onLongPressEnd()"
+                  (contextmenu)="onPromptContextMenu($event)"
+                  (click)="onPromptClick($event)"
+                  title="長押しでコピー"
+                >
                   {{ card.word.pinyin }}
                 </div>
                 <button
@@ -275,7 +295,17 @@ import { VocabularyService } from '../../services/vocabulary.service';
                 @if (isRevealed()) {
                   <div class="answer-divider"></div>
                   <div class="answer-block">
-                    <div class="hanzi-answer hanzi-font">
+                    <div
+                      class="hanzi-answer hanzi-font copyable-prompt"
+                      (pointerdown)="onLongPressStart($event, card.word.hanzi)"
+                      (pointermove)="onLongPressMove($event)"
+                      (pointerup)="onLongPressEnd()"
+                      (pointerleave)="onLongPressEnd()"
+                      (pointercancel)="onLongPressEnd()"
+                      (contextmenu)="onPromptContextMenu($event)"
+                      (click)="onPromptClick($event)"
+                      title="長押しでコピー"
+                    >
                       {{ card.word.hanzi }}
                     </div>
                     <div class="meaning-answer">{{ card.word.meaning }}</div>
@@ -492,6 +522,10 @@ import { VocabularyService } from '../../services/vocabulary.service';
       font-weight: 700;
       line-height: 1.25;
       color: var(--text-primary);
+    }
+    .copyable-prompt {
+      -webkit-touch-callout: none;
+      user-select: none;
     }
     .pinyin-prompt {
       font-family: 'Roboto', sans-serif;
@@ -832,6 +866,10 @@ export class StudyComponent implements OnInit, OnDestroy {
 
   private allWords: VocabWord[] = [];
   private progressMap = new Map<string, WordProgress>();
+  private longPressTimer: ReturnType<typeof setTimeout> | null = null;
+  private longPressTriggered = false;
+  private longPressStartX = 0;
+  private longPressStartY = 0;
 
   readonly currentCard = computed(
     () => this.queue()[this.currentIndex()] ?? null,
@@ -859,7 +897,98 @@ export class StudyComponent implements OnInit, OnDestroy {
   }
 
   ngOnDestroy(): void {
+    this.clearLongPressTimer();
     this.tts.stop();
+  }
+
+  onLongPressStart(event: PointerEvent, text: string): void {
+    if (event.button && event.button !== 0) return;
+    this.clearLongPressTimer();
+    this.longPressTriggered = false;
+    this.longPressStartX = event.clientX;
+    this.longPressStartY = event.clientY;
+    this.longPressTimer = setTimeout(() => {
+      this.longPressTimer = null;
+      this.longPressTriggered = true;
+      void this.copyText(text);
+    }, 500);
+  }
+
+  onLongPressMove(event: PointerEvent): void {
+    if (!this.longPressTimer) return;
+    const dx = Math.abs(event.clientX - this.longPressStartX);
+    const dy = Math.abs(event.clientY - this.longPressStartY);
+    if (dx > 12 || dy > 12) {
+      this.clearLongPressTimer();
+    }
+  }
+
+  onLongPressEnd(): void {
+    this.clearLongPressTimer();
+  }
+
+  onPromptContextMenu(event: Event): void {
+    event.preventDefault();
+  }
+
+  onPromptClick(event: Event): void {
+    if (this.longPressTriggered) {
+      event.stopPropagation();
+      this.longPressTriggered = false;
+    }
+  }
+
+  private clearLongPressTimer(): void {
+    if (this.longPressTimer !== null) {
+      clearTimeout(this.longPressTimer);
+      this.longPressTimer = null;
+    }
+  }
+
+  private async copyText(text: string): Promise<void> {
+    let copied = false;
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      }
+    } catch {
+      copied = false;
+    }
+
+    if (!copied && typeof document !== 'undefined') {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        ta.style.pointerEvents = 'none';
+        document.body.appendChild(ta);
+        ta.select();
+        copied = document.execCommand('copy');
+        document.body.removeChild(ta);
+      } catch {
+        copied = false;
+      }
+    }
+
+    if (copied) {
+      if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
+        try {
+          navigator.vibrate(30);
+        } catch {
+          // ignore
+        }
+      }
+      this.snackBar.open(`「${text}」をコピーしました`, undefined, {
+        duration: 1800,
+      });
+    } else {
+      this.snackBar.open('コピーに失敗しました', undefined, {
+        duration: 2000,
+      });
+    }
   }
 
   private async loadDataAndStart(includeAhead: boolean): Promise<void> {
