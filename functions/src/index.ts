@@ -3,6 +3,12 @@ import * as admin from 'firebase-admin';
 import { onRequest } from 'firebase-functions/v2/https';
 import { createOAuthRouter } from './oauth';
 import { buildOpenApiSpec } from './openapi';
+import {
+  createIpRateLimiter,
+  STANDARD_TIER_LIMITS,
+  TierLimits,
+  TierRateLimiter,
+} from './rate-limit';
 import { createStudyRouter } from './routes/study';
 
 if (admin.apps.length === 0) {
@@ -18,42 +24,17 @@ const ALLOWED_CORS_ORIGINS = new Set<string>([
   'https://claude.ai',
 ]);
 
-// Lightweight in-memory sliding-window rate limiter per instance (60 req/min per IP)
-const RATE_WINDOW_MS = 60 * 1000;
-const RATE_MAX_REQUESTS = 60;
-const rateBuckets = new Map<string, { count: number; resetAt: number }>();
-
-function rateLimitMiddleware(
-  req: Request,
-  res: Response,
-  next: NextFunction,
-): void {
-  const key = req.ip || 'unknown';
-  const now = Date.now();
-  const bucket = rateBuckets.get(key);
-  if (!bucket || bucket.resetAt <= now) {
-    rateBuckets.set(key, { count: 1, resetAt: now + RATE_WINDOW_MS });
-    next();
-    return;
-  }
-  bucket.count++;
-  if (bucket.count > RATE_MAX_REQUESTS) {
-    res
-      .status(429)
-      .set('Retry-After', String(Math.ceil((bucket.resetAt - now) / 1000)))
-      .json({
-        error: 'rate_limit_exceeded',
-        error_description: 'Too many requests. Please retry shortly.',
-      });
-    return;
-  }
-  next();
+export interface AppOptions {
+  standardLimits?: TierLimits;
+  unlimitedEmails?: string[];
+  dcrMaxPerHour?: number;
 }
 
 export function createApp(
   db: admin.firestore.Firestore = admin.firestore(),
   auth: admin.auth.Auth = admin.auth(),
   issuer: string = process.env['OAUTH_ISSUER'] || DEFAULT_ISSUER,
+  options: AppOptions = {},
 ): express.Express {
   const app = express();
   app.disable('x-powered-by');
@@ -93,7 +74,14 @@ export function createApp(
     next();
   });
 
-  app.use(rateLimitMiddleware);
+  // IP-level guard on OAuth token / revoke endpoints (data endpoints use per-user tiered rate limiting)
+  const oauthIpLimit = createIpRateLimiter(
+    60,
+    60 * 1000,
+    'Too many OAuth requests. Please retry shortly.',
+  );
+  app.use(['/oauth/token', '/oauth/revoke', '/api/v1/oauth'], oauthIpLimit);
+
   app.use(express.json({ limit: '16kb' }));
   app.use(express.urlencoded({ extended: false, limit: '16kb' }));
 
@@ -103,8 +91,15 @@ export function createApp(
       .json(buildOpenApiSpec(issuer));
   });
 
-  app.use(createOAuthRouter(db, auth, issuer));
-  app.use(createStudyRouter(db, auth));
+  const tierRateLimiter = new TierRateLimiter(
+    db,
+    auth,
+    options.standardLimits ?? STANDARD_TIER_LIMITS,
+    options.unlimitedEmails,
+  );
+
+  app.use(createOAuthRouter(db, auth, issuer, options.dcrMaxPerHour));
+  app.use(createStudyRouter(db, auth, tierRateLimiter));
 
   app.use((_req, res) => {
     res.status(404).json({ error: 'not_found' });

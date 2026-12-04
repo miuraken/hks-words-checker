@@ -3,6 +3,7 @@ import path from 'node:path';
 import { Response, Router } from 'express';
 import * as admin from 'firebase-admin';
 import { AuthenticatedRequest, createOAuthMiddleware } from '../oauth';
+import { TierRateLimiter } from '../rate-limit';
 
 export type StudyMode = 'tone' | 'audio';
 export type HskLevel = 1 | 2 | 3 | 4 | 5 | 6;
@@ -123,14 +124,17 @@ export function parseIntInRange(
 export function createStudyRouter(
   db: admin.firestore.Firestore,
   auth: admin.auth.Auth,
+  tierRateLimiter: TierRateLimiter,
 ): Router {
   const router = Router();
   const requireProgressRead = createOAuthMiddleware(db, 'progress:read');
+  const applyTierRateLimit = tierRateLimiter.middleware();
 
   // GET /api/v1/me — authenticated user metadata (no email/PII)
   router.get(
     '/api/v1/me',
     requireProgressRead,
+    applyTierRateLimit,
     async (req: AuthenticatedRequest, res: Response) => {
       const ctx = req.oauthAuth!;
       let displayName: string | null = null;
@@ -144,6 +148,7 @@ export function createStudyRouter(
         uid: ctx.uid,
         displayName,
         scopes: ctx.scopes,
+        tier: ctx.tier ?? 'standard',
       });
     },
   );
@@ -152,6 +157,7 @@ export function createStudyRouter(
   router.get(
     '/api/v1/summary',
     requireProgressRead,
+    applyTierRateLimit,
     async (req: AuthenticatedRequest, res: Response) => {
       const mode = parseMode(req.query['mode']);
       if (!mode) {
@@ -257,6 +263,7 @@ export function createStudyRouter(
   router.get(
     '/api/v1/words',
     requireProgressRead,
+    applyTierRateLimit,
     async (req: AuthenticatedRequest, res: Response) => {
       const mode = parseMode(req.query['mode']);
       const level = parseLevel(req.query['level'], true);
@@ -431,6 +438,7 @@ export function createStudyRouter(
   router.get(
     '/api/v1/stats/daily',
     requireProgressRead,
+    applyTierRateLimit,
     async (req: AuthenticatedRequest, res: Response) => {
       const mode = parseMode(req.query['mode']);
       const level = parseLevel(req.query['level'], false);

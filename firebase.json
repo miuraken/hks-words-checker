@@ -48,6 +48,13 @@
         }
       },
       {
+        "source": "/oauth/register",
+        "function": {
+          "functionId": "api",
+          "region": "asia-northeast1"
+        }
+      },
+      {
         "source": "/.well-known/oauth-authorization-server",
         "function": {
           "functionId": "api",

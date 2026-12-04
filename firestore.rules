@@ -17,5 +17,8 @@ service cloud.firestore {
     match /oauthTokens/{tokenHash} {
       allow read, write: if false;
     }
+    match /appConfig/{docId} {
+      allow read, write: if false;
+    }
   }
 }

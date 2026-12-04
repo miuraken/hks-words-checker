@@ -6,6 +6,7 @@ import {
   sha256Hex,
   timingSafeEqualStr,
 } from './crypto';
+import { createIpRateLimiter, RateLimitTier } from './rate-limit';
 
 export const ALLOWED_SCOPES = ['progress:read'] as const;
 export type AllowedScope = (typeof ALLOWED_SCOPES)[number];
@@ -13,6 +14,9 @@ export type AllowedScope = (typeof ALLOWED_SCOPES)[number];
 const AUTH_CODE_TTL_MS = 60 * 1000; // 60 seconds
 const ACCESS_TOKEN_TTL_MS = 60 * 60 * 1000; // 1 hour
 const REFRESH_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+const DYNAMIC_CLIENT_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+const DCR_RATE_WINDOW_MS = 60 * 60 * 1000; // 1 hour
+const DCR_MAX_REGISTRATIONS_PER_HOUR = 5;
 
 export interface OAuthClientRecord {
   name: string;
@@ -21,12 +25,15 @@ export interface OAuthClientRecord {
   allowedScopes: string[];
   enabled: boolean;
   requirePkce?: boolean;
+  isDynamic?: boolean;
+  expiresAt?: number;
 }
 
 export interface OAuthAuthContext {
   uid: string;
   clientId: string;
   scopes: string[];
+  tier?: RateLimitTier;
 }
 
 export interface AuthenticatedRequest extends Request {
@@ -57,25 +64,48 @@ export function parseAndValidateScopes(
   return Array.from(new Set(requested));
 }
 
-export function isRedirectUriAllowed(
-  redirectUri: string,
-  allowedUris: string[],
-): boolean {
+export function isValidRedirectUriFormat(redirectUri: string): boolean {
+  if (typeof redirectUri !== 'string' || redirectUri.length > 512) return false;
   let parsed: URL;
   try {
     parsed = new URL(redirectUri);
   } catch {
     return false;
   }
-  // Only HTTPS is allowed (localhost/127.0.0.1 permitted over http for local dev only)
+  const host = parsed.hostname.toLowerCase();
   const isLocalDev =
     parsed.protocol === 'http:' &&
-    (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1');
+    (host === 'localhost' || host === '127.0.0.1');
   if (parsed.protocol !== 'https:' && !isLocalDev) {
     return false;
   }
   if (parsed.hash) return false;
+  // Block cloud metadata / private IP ranges for non-localhost redirects
+  if (
+    !isLocalDev &&
+    (/^(10\.|192\.168\.|169\.254\.|127\.|0\.)/.test(host) ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) ||
+      host === '[::1]')
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function isRedirectUriAllowed(
+  redirectUri: string,
+  allowedUris: string[],
+): boolean {
+  if (!isValidRedirectUriFormat(redirectUri)) return false;
   return allowedUris.includes(redirectUri);
+}
+
+function isClientActive(client: OAuthClientRecord): boolean {
+  if (!client.enabled) return false;
+  if (typeof client.expiresAt === 'number' && client.expiresAt <= Date.now()) {
+    return false;
+  }
+  return true;
 }
 
 function extractClientCredentials(req: Request): {
@@ -201,8 +231,14 @@ export function createOAuthRouter(
   db: admin.firestore.Firestore,
   auth: admin.auth.Auth,
   issuer: string,
+  dcrMaxPerHour: number = DCR_MAX_REGISTRATIONS_PER_HOUR,
 ): Router {
   const router = Router();
+  const dcrRateLimit = createIpRateLimiter(
+    dcrMaxPerHour,
+    DCR_RATE_WINDOW_MS,
+    `Dynamic client registration limit (${dcrMaxPerHour}/hour) exceeded.`,
+  );
 
   // RFC 8414 OAuth 2.0 Authorization Server Metadata
   router.get('/.well-known/oauth-authorization-server', (_req, res) => {
@@ -211,6 +247,7 @@ export function createOAuthRouter(
       authorization_endpoint: `${issuer}/oauth/authorize`,
       token_endpoint: `${issuer}/oauth/token`,
       revocation_endpoint: `${issuer}/oauth/revoke`,
+      registration_endpoint: `${issuer}/oauth/register`,
       response_types_supported: ['code'],
       grant_types_supported: ['authorization_code', 'refresh_token'],
       code_challenge_methods_supported: ['S256'],
@@ -220,6 +257,105 @@ export function createOAuthRouter(
         'client_secret_basic',
         'none',
       ],
+    });
+  });
+
+  // RFC 7591 Dynamic Client Registration (with strict guardrails)
+  router.post('/oauth/register', dcrRateLimit, async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const body = (req.body ?? {}) as Record<string, unknown>;
+
+    const rawUris = body['redirect_uris'];
+    if (
+      !Array.isArray(rawUris) ||
+      rawUris.length === 0 ||
+      rawUris.length > 5 ||
+      !rawUris.every((u) => typeof u === 'string' && isValidRedirectUriFormat(u.trim()))
+    ) {
+      res.status(400).json({
+        error: 'invalid_redirect_uri',
+        error_description:
+          'redirect_uris must be an array of 1 to 5 valid HTTPS URLs (no fragments).',
+      });
+      return;
+    }
+    const redirectUris = Array.from(
+      new Set(rawUris.map((u) => (u as string).trim())),
+    );
+
+    const rawName =
+      typeof body['client_name'] === 'string' ? body['client_name'].trim() : '';
+    if (rawName.length > 80) {
+      res.status(400).json({
+        error: 'invalid_client_metadata',
+        error_description: 'client_name must be 80 characters or fewer.',
+      });
+      return;
+    }
+    const clientName = rawName || 'External AI Client';
+
+    const rawAuthMethod =
+      typeof body['token_endpoint_auth_method'] === 'string'
+        ? body['token_endpoint_auth_method'].trim()
+        : 'none';
+    if (
+      !['none', 'client_secret_post', 'client_secret_basic'].includes(
+        rawAuthMethod,
+      )
+    ) {
+      res.status(400).json({
+        error: 'invalid_client_metadata',
+        error_description:
+          'Unsupported token_endpoint_auth_method. Use none, client_secret_post, or client_secret_basic.',
+      });
+      return;
+    }
+
+    if (body['scope'] !== undefined) {
+      const validated = parseAndValidateScopes(body['scope'], [...ALLOWED_SCOPES]);
+      if (!validated) {
+        res.status(400).json({
+          error: 'invalid_client_metadata',
+          error_description: 'Only progress:read scope is supported.',
+        });
+        return;
+      }
+    }
+
+    const isPublic = rawAuthMethod === 'none';
+    const now = Date.now();
+    const clientId = `dcr_${generateOpaqueToken(16)}`;
+    const clientSecret = isPublic ? null : generateOpaqueToken(32);
+    const expiresAt = now + DYNAMIC_CLIENT_TTL_MS;
+
+    await db
+      .collection('oauthClients')
+      .doc(clientId)
+      .set({
+        name: clientName,
+        ...(clientSecret ? { secretHash: sha256Hex(clientSecret) } : {}),
+        redirectUris,
+        allowedScopes: ['progress:read'],
+        enabled: true,
+        requirePkce: true,
+        isDynamic: true,
+        createdAt: now,
+        expiresAt,
+      });
+
+    res.status(201).json({
+      client_id: clientId,
+      ...(clientSecret ? { client_secret: clientSecret } : {}),
+      client_id_issued_at: Math.floor(now / 1000),
+      ...(clientSecret
+        ? { client_secret_expires_at: Math.floor(expiresAt / 1000) }
+        : {}),
+      client_name: clientName,
+      redirect_uris: redirectUris,
+      grant_types: ['authorization_code', 'refresh_token'],
+      response_types: ['code'],
+      token_endpoint_auth_method: rawAuthMethod,
+      scope: 'progress:read',
     });
   });
 
@@ -253,10 +389,10 @@ export function createOAuthRouter(
     }
 
     const client = clientSnap.data() as OAuthClientRecord;
-    if (!client.enabled) {
+    if (!isClientActive(client)) {
       res.status(400).json({
         error: 'invalid_client',
-        error_description: 'Client is disabled',
+        error_description: 'Client is disabled or expired',
       });
       return;
     }
@@ -278,11 +414,14 @@ export function createOAuthRouter(
       return;
     }
 
+    const redirectHost = new URL(redirectUri).host;
     res.json({
       clientId,
       clientName: client.name,
       scopes,
       requirePkce: Boolean(client.requirePkce || !client.secretHash),
+      isDynamic: Boolean(client.isDynamic),
+      redirectHost,
     });
   });
 
@@ -336,7 +475,7 @@ export function createOAuthRouter(
     }
     const client = clientSnap.data() as OAuthClientRecord;
     if (
-      !client.enabled ||
+      !isClientActive(client) ||
       !isRedirectUriAllowed(redirectUri, client.redirectUris ?? [])
     ) {
       res.status(400).json({ error: 'invalid_request' });
@@ -427,7 +566,7 @@ export function createOAuthRouter(
       return;
     }
     const client = clientSnap.data() as OAuthClientRecord;
-    if (!client.enabled) {
+    if (!isClientActive(client)) {
       res.status(401).json({ error: 'invalid_client' });
       return;
     }

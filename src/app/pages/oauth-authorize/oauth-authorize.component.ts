@@ -13,6 +13,8 @@ interface ClientInfoResponse {
   clientName: string;
   scopes: string[];
   requirePkce: boolean;
+  isDynamic?: boolean;
+  redirectHost?: string;
 }
 
 @Component({
@@ -45,10 +47,21 @@ interface ClientInfoResponse {
           </div>
         } @else if (clientInfo(); as info) {
           <div class="client-box">
+            @if (info.isDynamic) {
+              <div class="dynamic-badge">
+                <mat-icon>info_outline</mat-icon>
+                <span>セルフサービス登録（未検証の外部アプリ）</span>
+              </div>
+            }
             <p class="client-lead">
               <strong>{{ info.clientName }}</strong> が、あなたの HSK
               学習データへのアクセスを要求しています。
             </p>
+            @if (info.redirectHost) {
+              <div class="redirect-host">
+                接続先ドメイン: <code>{{ info.redirectHost }}</code>
+              </div>
+            }
             <div class="scope-box">
               <div class="scope-title">付与される権限（読み取り専用）</div>
               <ul>
@@ -173,6 +186,33 @@ interface ClientInfoResponse {
       display: flex;
       flex-direction: column;
       gap: 10px;
+    }
+    .dynamic-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 10px;
+      border-radius: 10px;
+      background: var(--pill-nantonaku-bg);
+      color: var(--pill-nantonaku-fg);
+      font-size: 0.78rem;
+      font-weight: 600;
+      mat-icon {
+        font-size: 16px;
+        width: 16px;
+        height: 16px;
+      }
+    }
+    .redirect-host {
+      font-size: 0.8rem;
+      color: var(--text-secondary);
+      code {
+        background: var(--surface-subtle);
+        padding: 2px 6px;
+        border-radius: 6px;
+        font-weight: 600;
+        color: var(--text-primary);
+      }
     }
     .client-lead {
       margin: 0;
