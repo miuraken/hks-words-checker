@@ -123,6 +123,7 @@ const expressApp = createApp();
 export const api = onRequest(
   {
     region: 'asia-northeast1',
+    invoker: 'public',
     memory: '256MiB',
     timeoutSeconds: 30,
     maxInstances: 10,
