@@ -3,6 +3,7 @@ import path from 'node:path';
 
 const VOCAB_DIR = path.resolve('vocabulary');
 const OUT_DIR = path.resolve('public', 'assets', 'vocabulary');
+const FUNCTIONS_DATA_DIR = path.resolve('functions', 'data');
 const KANJI_DATA_PATH = path.resolve('scripts', 'kanji-tone-data.json');
 
 const kanjiData = fs.existsSync(KANJI_DATA_PATH)
@@ -320,6 +321,7 @@ function parseCsvLine(line) {
 }
 
 fs.mkdirSync(OUT_DIR, { recursive: true });
+fs.mkdirSync(FUNCTIONS_DATA_DIR, { recursive: true });
 
 let totalWords = 0;
 let wordsWithHints = 0;
@@ -363,8 +365,10 @@ for (let level = 1; level <= 6; level++) {
     });
   }
 
+  const jsonStr = JSON.stringify(words);
   const outPath = path.join(OUT_DIR, `hsk${level}.json`);
-  fs.writeFileSync(outPath, JSON.stringify(words), 'utf-8');
+  fs.writeFileSync(outPath, jsonStr, 'utf-8');
+  fs.writeFileSync(path.join(FUNCTIONS_DATA_DIR, `hsk${level}.json`), jsonStr, 'utf-8');
   totalWords += words.length;
   summary.push({ level, count: words.length });
 }

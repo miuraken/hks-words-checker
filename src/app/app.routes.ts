@@ -27,6 +27,13 @@ export const routes: Routes = [
       import('./pages/stats/stats.component').then((m) => m.StatsComponent),
   },
   {
+    path: 'oauth/authorize',
+    loadComponent: () =>
+      import('./pages/oauth-authorize/oauth-authorize.component').then(
+        (m) => m.OAuthAuthorizeComponent,
+      ),
+  },
+  {
     path: '**',
     redirectTo: '',
   },

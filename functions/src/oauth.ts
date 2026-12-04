@@ -1,0 +1,686 @@
+import { NextFunction, Request, Response, Router } from 'express';
+import * as admin from 'firebase-admin';
+import {
+  generateOpaqueToken,
+  sha256Base64Url,
+  sha256Hex,
+  timingSafeEqualStr,
+} from './crypto';
+
+export const ALLOWED_SCOPES = ['progress:read'] as const;
+export type AllowedScope = (typeof ALLOWED_SCOPES)[number];
+
+const AUTH_CODE_TTL_MS = 60 * 1000; // 60 seconds
+const ACCESS_TOKEN_TTL_MS = 60 * 60 * 1000; // 1 hour
+const REFRESH_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+
+export interface OAuthClientRecord {
+  name: string;
+  secretHash?: string;
+  redirectUris: string[];
+  allowedScopes: string[];
+  enabled: boolean;
+  requirePkce?: boolean;
+}
+
+export interface OAuthAuthContext {
+  uid: string;
+  clientId: string;
+  scopes: string[];
+}
+
+export interface AuthenticatedRequest extends Request {
+  oauthAuth?: OAuthAuthContext;
+}
+
+export function parseAndValidateScopes(
+  rawScope: unknown,
+  clientAllowedScopes: string[],
+): string[] | null {
+  const allowedSet = new Set(
+    clientAllowedScopes.filter((s) =>
+      (ALLOWED_SCOPES as readonly string[]).includes(s),
+    ),
+  );
+  if (rawScope === undefined || rawScope === null || rawScope === '') {
+    return allowedSet.has('progress:read') ? ['progress:read'] : null;
+  }
+  if (typeof rawScope !== 'string') return null;
+  const requested = rawScope
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (requested.length === 0) return null;
+  for (const s of requested) {
+    if (!allowedSet.has(s)) return null;
+  }
+  return Array.from(new Set(requested));
+}
+
+export function isRedirectUriAllowed(
+  redirectUri: string,
+  allowedUris: string[],
+): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(redirectUri);
+  } catch {
+    return false;
+  }
+  // Only HTTPS is allowed (localhost/127.0.0.1 permitted over http for local dev only)
+  const isLocalDev =
+    parsed.protocol === 'http:' &&
+    (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1');
+  if (parsed.protocol !== 'https:' && !isLocalDev) {
+    return false;
+  }
+  if (parsed.hash) return false;
+  return allowedUris.includes(redirectUri);
+}
+
+function extractClientCredentials(req: Request): {
+  clientId: string | null;
+  clientSecret: string | null;
+} {
+  const authHeader = req.header('authorization') ?? '';
+  if (authHeader.startsWith('Basic ')) {
+    try {
+      const decoded = Buffer.from(authHeader.slice(6).trim(), 'base64').toString(
+        'utf8',
+      );
+      const sep = decoded.indexOf(':');
+      if (sep > 0) {
+        return {
+          clientId: decodeURIComponent(decoded.slice(0, sep)),
+          clientSecret: decodeURIComponent(decoded.slice(sep + 1)),
+        };
+      }
+    } catch {
+      return { clientId: null, clientSecret: null };
+    }
+  }
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  return {
+    clientId: typeof body['client_id'] === 'string' ? body['client_id'] : null,
+    clientSecret:
+      typeof body['client_secret'] === 'string' ? body['client_secret'] : null,
+  };
+}
+
+export function createOAuthMiddleware(
+  db: admin.firestore.Firestore,
+  requiredScope: AllowedScope,
+) {
+  return async (
+    req: AuthenticatedRequest,
+    res: Response,
+    next: NextFunction,
+  ): Promise<void> => {
+    const authHeader = req.header('authorization') ?? '';
+    if (!authHeader.startsWith('Bearer ')) {
+      res
+        .status(401)
+        .set('WWW-Authenticate', 'Bearer realm="hsk-words-checker"')
+        .json({ error: 'invalid_token', error_description: 'Missing Bearer token' });
+      return;
+    }
+
+    const token = authHeader.slice(7).trim();
+    if (!token || token.length > 512) {
+      res
+        .status(401)
+        .set('WWW-Authenticate', 'Bearer error="invalid_token"')
+        .json({ error: 'invalid_token', error_description: 'Malformed token' });
+      return;
+    }
+
+    try {
+      const tokenHash = sha256Hex(token);
+      const snap = await db.collection('oauthTokens').doc(tokenHash).get();
+      if (!snap.exists) {
+        res
+          .status(401)
+          .set('WWW-Authenticate', 'Bearer error="invalid_token"')
+          .json({ error: 'invalid_token', error_description: 'Token not found' });
+        return;
+      }
+
+      const data = snap.data() as {
+        type: string;
+        uid: string;
+        clientId: string;
+        scope: string;
+        expiresAt: number;
+        revoked: boolean;
+      };
+
+      if (
+        data.type !== 'access' ||
+        data.revoked ||
+        typeof data.expiresAt !== 'number' ||
+        data.expiresAt <= Date.now()
+      ) {
+        res
+          .status(401)
+          .set('WWW-Authenticate', 'Bearer error="invalid_token"')
+          .json({
+            error: 'invalid_token',
+            error_description: 'Token expired or revoked',
+          });
+        return;
+      }
+
+      const scopes = (data.scope || '').split(/\s+/).filter(Boolean);
+      if (!scopes.includes(requiredScope)) {
+        res
+          .status(403)
+          .set(
+            'WWW-Authenticate',
+            `Bearer error="insufficient_scope", scope="${requiredScope}"`,
+          )
+          .json({
+            error: 'insufficient_scope',
+            error_description: `Required scope: ${requiredScope}`,
+          });
+        return;
+      }
+
+      req.oauthAuth = {
+        uid: data.uid,
+        clientId: data.clientId,
+        scopes,
+      };
+      next();
+    } catch {
+      res.status(500).json({ error: 'server_error' });
+    }
+  };
+}
+
+export function createOAuthRouter(
+  db: admin.firestore.Firestore,
+  auth: admin.auth.Auth,
+  issuer: string,
+): Router {
+  const router = Router();
+
+  // RFC 8414 OAuth 2.0 Authorization Server Metadata
+  router.get('/.well-known/oauth-authorization-server', (_req, res) => {
+    res.set('Cache-Control', 'public, max-age=3600').json({
+      issuer,
+      authorization_endpoint: `${issuer}/oauth/authorize`,
+      token_endpoint: `${issuer}/oauth/token`,
+      revocation_endpoint: `${issuer}/oauth/revoke`,
+      response_types_supported: ['code'],
+      grant_types_supported: ['authorization_code', 'refresh_token'],
+      code_challenge_methods_supported: ['S256'],
+      scopes_supported: [...ALLOWED_SCOPES],
+      token_endpoint_auth_methods_supported: [
+        'client_secret_post',
+        'client_secret_basic',
+        'none',
+      ],
+    });
+  });
+
+  // Consent page preflight: verify client_id & redirect_uri before showing consent UI
+  router.get('/api/v1/oauth/client-info', async (req, res) => {
+    const clientId =
+      typeof req.query['client_id'] === 'string'
+        ? req.query['client_id'].trim()
+        : '';
+    const redirectUri =
+      typeof req.query['redirect_uri'] === 'string'
+        ? req.query['redirect_uri'].trim()
+        : '';
+    const rawScope = req.query['scope'];
+
+    if (!clientId || !redirectUri) {
+      res.status(400).json({
+        error: 'invalid_request',
+        error_description: 'client_id and redirect_uri are required',
+      });
+      return;
+    }
+
+    const clientSnap = await db.collection('oauthClients').doc(clientId).get();
+    if (!clientSnap.exists) {
+      res.status(400).json({
+        error: 'invalid_client',
+        error_description: 'Unknown client_id',
+      });
+      return;
+    }
+
+    const client = clientSnap.data() as OAuthClientRecord;
+    if (!client.enabled) {
+      res.status(400).json({
+        error: 'invalid_client',
+        error_description: 'Client is disabled',
+      });
+      return;
+    }
+
+    if (!isRedirectUriAllowed(redirectUri, client.redirectUris ?? [])) {
+      res.status(400).json({
+        error: 'invalid_request',
+        error_description: 'redirect_uri is not registered for this client',
+      });
+      return;
+    }
+
+    const scopes = parseAndValidateScopes(rawScope, client.allowedScopes ?? []);
+    if (!scopes) {
+      res.status(400).json({
+        error: 'invalid_scope',
+        error_description: 'Requested scope is not allowed',
+      });
+      return;
+    }
+
+    res.json({
+      clientId,
+      clientName: client.name,
+      scopes,
+      requirePkce: Boolean(client.requirePkce || !client.secretHash),
+    });
+  });
+
+  // Issue authorization code after user authenticates with Firebase Auth and clicks Approve
+  router.post('/api/v1/oauth/codes', async (req, res) => {
+    const authHeader = req.header('authorization') ?? '';
+    if (!authHeader.startsWith('Bearer ')) {
+      res.status(401).json({
+        error: 'unauthorized',
+        error_description: 'Firebase ID token is required',
+      });
+      return;
+    }
+
+    let decodedToken: admin.auth.DecodedIdToken;
+    try {
+      decodedToken = await auth.verifyIdToken(authHeader.slice(7).trim(), true);
+    } catch {
+      res.status(401).json({
+        error: 'unauthorized',
+        error_description: 'Invalid or expired Firebase ID token',
+      });
+      return;
+    }
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const clientId =
+      typeof body['client_id'] === 'string' ? body['client_id'].trim() : '';
+    const redirectUri =
+      typeof body['redirect_uri'] === 'string'
+        ? body['redirect_uri'].trim()
+        : '';
+    const codeChallenge =
+      typeof body['code_challenge'] === 'string'
+        ? body['code_challenge'].trim()
+        : '';
+    const codeChallengeMethod =
+      typeof body['code_challenge_method'] === 'string'
+        ? body['code_challenge_method'].trim()
+        : '';
+
+    if (!clientId || !redirectUri) {
+      res.status(400).json({ error: 'invalid_request' });
+      return;
+    }
+
+    const clientSnap = await db.collection('oauthClients').doc(clientId).get();
+    if (!clientSnap.exists) {
+      res.status(400).json({ error: 'invalid_client' });
+      return;
+    }
+    const client = clientSnap.data() as OAuthClientRecord;
+    if (
+      !client.enabled ||
+      !isRedirectUriAllowed(redirectUri, client.redirectUris ?? [])
+    ) {
+      res.status(400).json({ error: 'invalid_request' });
+      return;
+    }
+
+    const scopes = parseAndValidateScopes(
+      body['scope'],
+      client.allowedScopes ?? [],
+    );
+    if (!scopes) {
+      res.status(400).json({ error: 'invalid_scope' });
+      return;
+    }
+
+    const pkceRequired = Boolean(client.requirePkce || !client.secretHash);
+    if (pkceRequired && !codeChallenge) {
+      res.status(400).json({
+        error: 'invalid_request',
+        error_description: 'PKCE code_challenge (S256) is required',
+      });
+      return;
+    }
+    if (codeChallenge) {
+      if (codeChallengeMethod !== 'S256') {
+        res.status(400).json({
+          error: 'invalid_request',
+          error_description: 'Only S256 code_challenge_method is supported',
+        });
+        return;
+      }
+      if (!/^[A-Za-z0-9_-]{43,128}$/.test(codeChallenge)) {
+        res.status(400).json({
+          error: 'invalid_request',
+          error_description: 'Invalid code_challenge format',
+        });
+        return;
+      }
+    }
+
+    const code = generateOpaqueToken(32);
+    const codeHash = sha256Hex(code);
+    const now = Date.now();
+
+    await db
+      .collection('oauthCodes')
+      .doc(codeHash)
+      .set({
+        uid: decodedToken.uid,
+        clientId,
+        redirectUri,
+        scope: scopes.join(' '),
+        ...(codeChallenge
+          ? { codeChallenge, codeChallengeMethod: 'S256' }
+          : {}),
+        createdAt: now,
+        expiresAt: now + AUTH_CODE_TTL_MS,
+        used: false,
+      });
+
+    res.set('Cache-Control', 'no-store').json({
+      code,
+      expires_in: Math.floor(AUTH_CODE_TTL_MS / 1000),
+    });
+  });
+
+  // OAuth 2.0 Token Endpoint (authorization_code & refresh_token)
+  router.post('/oauth/token', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    res.set('Pragma', 'no-cache');
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const grantType =
+      typeof body['grant_type'] === 'string' ? body['grant_type'] : '';
+    const { clientId, clientSecret } = extractClientCredentials(req);
+
+    if (!clientId) {
+      res.status(401).json({
+        error: 'invalid_client',
+        error_description: 'Missing client_id',
+      });
+      return;
+    }
+
+    const clientSnap = await db.collection('oauthClients').doc(clientId).get();
+    if (!clientSnap.exists) {
+      res.status(401).json({ error: 'invalid_client' });
+      return;
+    }
+    const client = clientSnap.data() as OAuthClientRecord;
+    if (!client.enabled) {
+      res.status(401).json({ error: 'invalid_client' });
+      return;
+    }
+
+    if (client.secretHash) {
+      if (
+        !clientSecret ||
+        !timingSafeEqualStr(sha256Hex(clientSecret), client.secretHash)
+      ) {
+        res.status(401).json({ error: 'invalid_client' });
+        return;
+      }
+    }
+
+    if (grantType === 'authorization_code') {
+      const code = typeof body['code'] === 'string' ? body['code'].trim() : '';
+      const redirectUri =
+        typeof body['redirect_uri'] === 'string'
+          ? body['redirect_uri'].trim()
+          : '';
+      const codeVerifier =
+        typeof body['code_verifier'] === 'string'
+          ? body['code_verifier'].trim()
+          : '';
+
+      if (!code || !redirectUri) {
+        res.status(400).json({ error: 'invalid_request' });
+        return;
+      }
+
+      const codeHash = sha256Hex(code);
+      const codeRef = db.collection('oauthCodes').doc(codeHash);
+
+      let codeData: {
+        uid: string;
+        clientId: string;
+        redirectUri: string;
+        scope: string;
+        codeChallenge?: string;
+        expiresAt: number;
+        used: boolean;
+      } | null = null;
+
+      try {
+        codeData = await db.runTransaction(async (tx) => {
+          const snap = await tx.get(codeRef);
+          if (!snap.exists) return null;
+          const d = snap.data() as NonNullable<typeof codeData>;
+          if (d.used || d.expiresAt <= Date.now()) {
+            return null;
+          }
+          if (d.clientId !== clientId || d.redirectUri !== redirectUri) {
+            return null;
+          }
+          tx.update(codeRef, { used: true, usedAt: Date.now() });
+          return d;
+        });
+      } catch {
+        res.status(500).json({ error: 'server_error' });
+        return;
+      }
+
+      if (!codeData) {
+        res.status(400).json({
+          error: 'invalid_grant',
+          error_description: 'Authorization code is invalid, expired, or used',
+        });
+        return;
+      }
+
+      if (codeData.codeChallenge) {
+        if (
+          !codeVerifier ||
+          !/^[A-Za-z0-9._~-]{43,128}$/.test(codeVerifier) ||
+          !timingSafeEqualStr(
+            sha256Base64Url(codeVerifier),
+            codeData.codeChallenge,
+          )
+        ) {
+          res.status(400).json({
+            error: 'invalid_grant',
+            error_description: 'PKCE code_verifier mismatch',
+          });
+          return;
+        }
+      }
+
+      const tokens = await issueTokenPair(
+        db,
+        codeData.uid,
+        clientId,
+        codeData.scope,
+        generateOpaqueToken(16),
+      );
+      res.json(tokens);
+      return;
+    }
+
+    if (grantType === 'refresh_token') {
+      const refreshToken =
+        typeof body['refresh_token'] === 'string'
+          ? body['refresh_token'].trim()
+          : '';
+      if (!refreshToken) {
+        res.status(400).json({ error: 'invalid_request' });
+        return;
+      }
+
+      const rtHash = sha256Hex(refreshToken);
+      const rtRef = db.collection('oauthTokens').doc(rtHash);
+
+      let tokenDoc: {
+        type: string;
+        uid: string;
+        clientId: string;
+        scope: string;
+        expiresAt: number;
+        revoked: boolean;
+        familyId: string;
+      } | null = null;
+      let reuseDetectedFamily: string | null = null;
+
+      try {
+        tokenDoc = await db.runTransaction(async (tx) => {
+          const snap = await tx.get(rtRef);
+          if (!snap.exists) return null;
+          const d = snap.data() as NonNullable<typeof tokenDoc>;
+          if (d.type !== 'refresh' || d.clientId !== clientId) return null;
+          if (d.revoked) {
+            reuseDetectedFamily = d.familyId;
+            return null;
+          }
+          if (d.expiresAt <= Date.now()) return null;
+          tx.update(rtRef, { revoked: true, rotatedAt: Date.now() });
+          return d;
+        });
+      } catch {
+        res.status(500).json({ error: 'server_error' });
+        return;
+      }
+
+      if (reuseDetectedFamily) {
+        // Revoke entire token family on refresh token replay
+        const familySnap = await db
+          .collection('oauthTokens')
+          .where('familyId', '==', reuseDetectedFamily)
+          .get();
+        const batch = db.batch();
+        familySnap.forEach((doc) => batch.update(doc.ref, { revoked: true }));
+        await batch.commit();
+      }
+
+      if (!tokenDoc) {
+        res.status(400).json({
+          error: 'invalid_grant',
+          error_description: 'Refresh token is invalid, expired, or revoked',
+        });
+        return;
+      }
+
+      const tokens = await issueTokenPair(
+        db,
+        tokenDoc.uid,
+        clientId,
+        tokenDoc.scope,
+        tokenDoc.familyId,
+      );
+      res.json(tokens);
+      return;
+    }
+
+    res.status(400).json({ error: 'unsupported_grant_type' });
+  });
+
+  // RFC 7009 Token Revocation Endpoint
+  router.post('/oauth/revoke', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const token = typeof body['token'] === 'string' ? body['token'].trim() : '';
+    if (!token) {
+      res.status(400).json({ error: 'invalid_request' });
+      return;
+    }
+
+    const tokenHash = sha256Hex(token);
+    const ref = db.collection('oauthTokens').doc(tokenHash);
+    const snap = await ref.get();
+    if (snap.exists) {
+      const data = snap.data() as { familyId?: string };
+      if (data.familyId) {
+        const familySnap = await db
+          .collection('oauthTokens')
+          .where('familyId', '==', data.familyId)
+          .get();
+        const batch = db.batch();
+        familySnap.forEach((doc) => batch.update(doc.ref, { revoked: true }));
+        await batch.commit();
+      } else {
+        await ref.update({ revoked: true });
+      }
+    }
+
+    res.status(200).json({ revoked: true });
+  });
+
+  return router;
+}
+
+async function issueTokenPair(
+  db: admin.firestore.Firestore,
+  uid: string,
+  clientId: string,
+  scope: string,
+  familyId: string,
+): Promise<{
+  access_token: string;
+  token_type: 'Bearer';
+  expires_in: number;
+  refresh_token: string;
+  scope: string;
+}> {
+  const now = Date.now();
+  const accessToken = generateOpaqueToken(32);
+  const refreshToken = generateOpaqueToken(32);
+
+  const batch = db.batch();
+  batch.set(db.collection('oauthTokens').doc(sha256Hex(accessToken)), {
+    type: 'access',
+    uid,
+    clientId,
+    scope,
+    familyId,
+    createdAt: now,
+    expiresAt: now + ACCESS_TOKEN_TTL_MS,
+    revoked: false,
+  });
+  batch.set(db.collection('oauthTokens').doc(sha256Hex(refreshToken)), {
+    type: 'refresh',
+    uid,
+    clientId,
+    scope,
+    familyId,
+    createdAt: now,
+    expiresAt: now + REFRESH_TOKEN_TTL_MS,
+    revoked: false,
+  });
+  await batch.commit();
+
+  return {
+    access_token: accessToken,
+    token_type: 'Bearer',
+    expires_in: Math.floor(ACCESS_TOKEN_TTL_MS / 1000),
+    refresh_token: refreshToken,
+    scope,
+  };
+}
