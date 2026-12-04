@@ -47,4 +47,3 @@ Thumbs.db
 .firebase/
 functions/node_modules/
 functions/dist/
-functions/package-lock.json

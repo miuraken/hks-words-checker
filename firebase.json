@@ -11,8 +11,7 @@
         "node_modules",
         ".git",
         "firebase-debug.log",
-        "firebase-debug.*.log",
-        "package-lock.json"
+        "firebase-debug.*.log"
       ],
       "predeploy": [
         "node \"$RESOURCE_DIR/node_modules/typescript/bin/tsc\" -p \"$RESOURCE_DIR/tsconfig.json\""
