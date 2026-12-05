@@ -61,6 +61,9 @@ export interface WordProgress {
   lastTestedAt: number; // epoch ms
   nextReviewAt: number | null; // epoch ms
   archivedAt: number | null; // epoch ms
+  intervalDays?: number; // 現在の復習間隔（日）
+  easeFactor?: number; // 定着しやすさ係数（既定 2.5、1.3〜3.0）
+  lapseCount?: number; // 覚えた状態から逆戻りした回数
 }
 
 export interface LevelSummary {

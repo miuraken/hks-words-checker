@@ -178,11 +178,17 @@ import { VocabularyService } from '../../services/vocabulary.service';
             [attr.aria-label]="isRevealed() ? '解答表示中' : 'タップして答えを表示'"
           >
             <div class="card-meta">
-              <span class="status-pill" [class.retry]="card.isRetryInSession">
+              <span
+                class="status-pill"
+                [class.retry]="card.isRetryInSession"
+                [class.lapse]="!card.isRetryInSession && (card.progress?.lapseCount ?? 0) > 0"
+              >
                 @if (card.isRetryInSession) {
                   再チャレンジ
                 } @else if (!card.progress) {
                   新規
+                } @else if ((card.progress.lapseCount ?? 0) > 0) {
+                  要復習 ×{{ card.progress.lapseCount }}
                 } @else {
                   復習
                 }
@@ -356,7 +362,7 @@ import { VocabularyService } from '../../services/vocabulary.service';
                 (click)="submitScore('nantonaku')"
               >
                 <span class="label">なんとなく</span>
-                <span class="sub">6時間後</span>
+                <span class="sub">{{ nantonakuSubLabel() }}</span>
               </button>
               <button
                 mat-flat-button
@@ -364,7 +370,7 @@ import { VocabularyService } from '../../services/vocabulary.service';
                 (click)="submitScore('oboeta')"
               >
                 <span class="label">覚えた</span>
-                <span class="sub">忘却曲線</span>
+                <span class="sub">{{ oboetaSubLabel() }}</span>
               </button>
               <button
                 mat-flat-button
@@ -492,6 +498,10 @@ import { VocabularyService } from '../../services/vocabulary.service';
       &.retry {
         background: #fef7e0;
         color: #b06000;
+      }
+      &.lapse {
+        background: var(--pill-madamada-bg);
+        color: var(--pill-madamada-fg);
       }
     }
     .streak-dots {
@@ -874,6 +884,28 @@ export class StudyComponent implements OnInit, OnDestroy {
   readonly currentCard = computed(
     () => this.queue()[this.currentIndex()] ?? null,
   );
+
+  readonly nantonakuSubLabel = computed(() => {
+    const card = this.currentCard();
+    if (!card) return '1日後';
+    return this.srs.formatNextIntervalLabel(
+      card.word,
+      this.mode(),
+      card.progress,
+      'nantonaku',
+    );
+  });
+
+  readonly oboetaSubLabel = computed(() => {
+    const card = this.currentCard();
+    if (!card) return '2日後';
+    return this.srs.formatNextIntervalLabel(
+      card.word,
+      this.mode(),
+      card.progress,
+      'oboeta',
+    );
+  });
 
   readonly relatedWords = computed(() => {
     if (this.mode() !== 'tone' || !this.isRevealed() || !this.relatedWordsReady()) {

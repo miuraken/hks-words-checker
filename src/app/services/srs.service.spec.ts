@@ -1,6 +1,12 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import { SrsService } from './srs.service';
-import { VocabWord } from '../models/vocab.model';
+import {
+  DEFAULT_EASE_FACTOR,
+  SrsService,
+} from './srs.service';
+import { VocabWord, WordProgress } from '../models/vocab.model';
+
+const ONE_HOUR_MS = 60 * 60 * 1000;
+const ONE_DAY_MS = 24 * ONE_HOUR_MS;
 
 describe('SrsService', () => {
   let service: SrsService;
@@ -17,23 +23,38 @@ describe('SrsService', () => {
     service = new SrsService();
   });
 
-  it('archives a word after 3 consecutive oboeta answers', () => {
+  it('uses elongated intervals (2d -> 5d -> archived) for 3 consecutive oboeta answers', () => {
     const t0 = 1_700_000_000_000;
     const p1 = service.calculateNextProgress(sampleWord, 'tone', null, 'oboeta', t0);
     expect(p1.streak).toBe(1);
     expect(p1.status).toBe('learning');
-    expect(p1.nextReviewAt).toBe(t0 + 24 * 60 * 60 * 1000);
+    expect(p1.intervalDays).toBe(2);
+    expect(p1.nextReviewAt).toBe(t0 + 2 * ONE_DAY_MS);
 
-    const p2 = service.calculateNextProgress(sampleWord, 'tone', p1, 'oboeta', t0 + 1000);
+    const t1 = t0 + 2 * ONE_DAY_MS;
+    const p2 = service.calculateNextProgress(sampleWord, 'tone', p1, 'oboeta', t1);
     expect(p2.streak).toBe(2);
     expect(p2.status).toBe('learning');
-    expect(p2.nextReviewAt).toBe(t0 + 1000 + 3 * 24 * 60 * 60 * 1000);
+    expect(p2.intervalDays).toBe(5);
+    expect(p2.nextReviewAt).toBe(t1 + 5 * ONE_DAY_MS);
 
-    const p3 = service.calculateNextProgress(sampleWord, 'tone', p2, 'oboeta', t0 + 2000);
+    const t2 = t1 + 5 * ONE_DAY_MS;
+    const p3 = service.calculateNextProgress(sampleWord, 'tone', p2, 'oboeta', t2);
     expect(p3.streak).toBe(3);
     expect(p3.status).toBe('archived');
     expect(p3.nextReviewAt).toBeNull();
-    expect(p3.archivedAt).toBe(t0 + 2000);
+    expect(p3.archivedAt).toBe(t2);
+  });
+
+  it('extends interval when actual elapsed time exceeds scheduled interval', () => {
+    const t0 = 1_700_000_000_000;
+    const p1 = service.calculateNextProgress(sampleWord, 'tone', null, 'oboeta', t0);
+    // Answered 4 days later (instead of 2 days) and still remembered
+    const tLate = t0 + 4 * ONE_DAY_MS;
+    const p2 = service.calculateNextProgress(sampleWord, 'tone', p1, 'oboeta', tLate);
+    expect(p2.streak).toBe(2);
+    expect(p2.intervalDays).toBeGreaterThanOrEqual(10);
+    expect(p2.intervalDays).toBeLessThanOrEqual(14);
   });
 
   it('archives immediately on daijobu', () => {
@@ -46,64 +67,87 @@ describe('SrsService', () => {
     expect(p.lastResult).toBe('daijobu');
   });
 
-  it('resets streak on nantonaku (6h) and madamada (1m)', () => {
+  it('tracks lapses when regressing from oboeta to nantonaku (12h) vs normal nantonaku (24h)', () => {
     const t0 = 1_700_000_000_000;
+    // Normal nantonaku on unseen word -> 24h, lapseCount 0
+    const pNormal = service.calculateNextProgress(
+      sampleWord,
+      'audio',
+      null,
+      'nantonaku',
+      t0,
+    );
+    expect(pNormal.streak).toBe(0);
+    expect(pNormal.lapseCount).toBe(0);
+    expect(pNormal.nextReviewAt).toBe(t0 + ONE_DAY_MS);
+
+    // Regression from oboeta -> nantonaku -> 12h, lapseCount 1, lower easeFactor
     const p1 = service.calculateNextProgress(sampleWord, 'audio', null, 'oboeta', t0);
-    expect(p1.streak).toBe(1);
-
-    const pNanto = service.calculateNextProgress(sampleWord, 'audio', p1, 'nantonaku', t0 + 5000);
-    expect(pNanto.streak).toBe(0);
-    expect(pNanto.status).toBe('learning');
-    expect(pNanto.nextReviewAt).toBe(t0 + 5000 + 6 * 60 * 60 * 1000);
-
-    const pMada = service.calculateNextProgress(sampleWord, 'audio', p1, 'madamada', t0 + 5000);
-    expect(pMada.streak).toBe(0);
-    expect(pMada.status).toBe('learning');
-    expect(pMada.nextReviewAt).toBe(t0 + 5000 + 60 * 1000);
+    const pLapse = service.calculateNextProgress(
+      sampleWord,
+      'audio',
+      p1,
+      'nantonaku',
+      t0 + 5000,
+    );
+    expect(pLapse.streak).toBe(0);
+    expect(pLapse.lapseCount).toBe(1);
+    expect(pLapse.easeFactor).toBeLessThan(DEFAULT_EASE_FACTOR);
+    expect(pLapse.nextReviewAt).toBe(t0 + 5000 + 12 * ONE_HOUR_MS);
   });
 
-  it('prioritizes due learning words before new words and excludes archived words', () => {
+  it('reserves new-word slots (10 review : 5 new) and prioritizes lapsed words first', () => {
     const now = 1_700_000_000_000;
-    const w1: VocabWord = { ...sampleWord, id: 'hsk1_1', number: 1 };
-    const w2: VocabWord = { ...sampleWord, id: 'hsk1_2', number: 2 };
-    const w3: VocabWord = { ...sampleWord, id: 'hsk1_3', number: 3 };
+    const words: VocabWord[] = [];
+    const progressMap = new Map<string, WordProgress>();
 
-    const progressMap = new Map([
-      [
-        'hsk1_1',
-        {
-          wordId: 'hsk1_1',
-          mode: 'tone' as const,
-          level: 1 as const,
-          status: 'archived' as const,
-          streak: 3,
-          totalAttempts: 3,
-          correctCount: 3,
-          lastResult: 'daijobu' as const,
-          lastTestedAt: now - 1000,
-          nextReviewAt: null,
-          archivedAt: now - 1000,
-        },
-      ],
-      [
-        'hsk1_2',
-        {
-          wordId: 'hsk1_2',
-          mode: 'tone' as const,
-          level: 1 as const,
-          status: 'learning' as const,
-          streak: 1,
-          totalAttempts: 1,
+    // 14 due review words (including 2 lapsed words at the end) + 8 unseen new words
+    for (let i = 1; i <= 22; i++) {
+      const id = `hsk1_${i}`;
+      words.push({ ...sampleWord, id, number: i });
+      if (i <= 14) {
+        const isLapsed = i >= 13;
+        progressMap.set(id, {
+          wordId: id,
+          mode: 'tone',
+          level: 1,
+          status: 'learning',
+          streak: isLapsed ? 0 : 1,
+          totalAttempts: isLapsed ? 3 : 1,
           correctCount: 1,
-          lastResult: 'oboeta' as const,
-          lastTestedAt: now - 10000,
-          nextReviewAt: now - 100,
+          lastResult: isLapsed ? 'nantonaku' : 'oboeta',
+          lastTestedAt: now - 3 * ONE_DAY_MS,
+          nextReviewAt: now - (15 - i) * ONE_HOUR_MS,
           archivedAt: null,
-        },
-      ],
-    ]);
+          lapseCount: isLapsed ? 2 : 0,
+        });
+      }
+    }
 
-    const q = service.buildSessionQueue([w1, w2, w3], progressMap, 15, now);
-    expect(q.map((c) => c.word.id)).toEqual(['hsk1_2', 'hsk1_3']);
+    const q = service.buildSessionQueue(words, progressMap, 15, now);
+    expect(q.length).toBe(15);
+
+    const newInQueue = q.filter((c) => c.progress === null);
+    const reviewInQueue = q.filter((c) => c.progress !== null);
+    expect(newInQueue.length).toBe(5);
+    expect(reviewInQueue.length).toBe(10);
+
+    // Lapsed words (hsk1_13, hsk1_14) must be included in the 10 reviews
+    const ids = new Set(reviewInQueue.map((c) => c.word.id));
+    expect(ids.has('hsk1_13')).toBe(true);
+    expect(ids.has('hsk1_14')).toBe(true);
+  });
+
+  it('formats dynamic next interval labels accurately', () => {
+    const t0 = 1_700_000_000_000;
+    expect(service.formatNextIntervalLabel(sampleWord, 'tone', null, 'nantonaku', t0)).toBe('1日後');
+    expect(service.formatNextIntervalLabel(sampleWord, 'tone', null, 'oboeta', t0)).toBe('2日後');
+
+    const p1 = service.calculateNextProgress(sampleWord, 'tone', null, 'oboeta', t0);
+    expect(service.formatNextIntervalLabel(sampleWord, 'tone', p1, 'nantonaku', t0 + 1000)).toBe('12時間後');
+    expect(service.formatNextIntervalLabel(sampleWord, 'tone', p1, 'oboeta', t0 + 2 * ONE_DAY_MS)).toBe('5日後');
+
+    const p2 = service.calculateNextProgress(sampleWord, 'tone', p1, 'oboeta', t0 + 2 * ONE_DAY_MS);
+    expect(service.formatNextIntervalLabel(sampleWord, 'tone', p2, 'oboeta', t0 + 7 * ONE_DAY_MS)).toBe('習得済');
   });
 });
