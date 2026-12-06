@@ -1,5 +1,6 @@
 import { NextFunction, Request, Response, Router } from 'express';
 import * as admin from 'firebase-admin';
+import * as logger from 'firebase-functions/logger';
 import {
   generateOpaqueToken,
   sha256Base64Url,
@@ -14,6 +15,7 @@ export type AllowedScope = (typeof ALLOWED_SCOPES)[number];
 const AUTH_CODE_TTL_MS = 60 * 1000; // 60 seconds
 const ACCESS_TOKEN_TTL_MS = 60 * 60 * 1000; // 1 hour
 const REFRESH_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+const REFRESH_ROTATION_GRACE_MS = 60 * 1000; // 60 seconds
 const DYNAMIC_CLIENT_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 const DCR_RATE_WINDOW_MS = 60 * 60 * 1000; // 1 hour
 const DCR_MAX_REGISTRATIONS_PER_HOUR = 5;
@@ -148,6 +150,10 @@ export function createOAuthMiddleware(
   ): Promise<void> => {
     const authHeader = req.header('authorization') ?? '';
     if (!authHeader.startsWith('Bearer ')) {
+      logger.warn('oauth_middleware_unauthorized', {
+        reason: 'missing_bearer_token',
+        path: req.path,
+      });
       res
         .status(401)
         .set('WWW-Authenticate', 'Bearer realm="hsk-words-checker"')
@@ -157,6 +163,10 @@ export function createOAuthMiddleware(
 
     const token = authHeader.slice(7).trim();
     if (!token || token.length > 512) {
+      logger.warn('oauth_middleware_unauthorized', {
+        reason: 'malformed_token',
+        path: req.path,
+      });
       res
         .status(401)
         .set('WWW-Authenticate', 'Bearer error="invalid_token"')
@@ -168,6 +178,10 @@ export function createOAuthMiddleware(
       const tokenHash = sha256Hex(token);
       const snap = await db.collection('oauthTokens').doc(tokenHash).get();
       if (!snap.exists) {
+        logger.warn('oauth_middleware_unauthorized', {
+          reason: 'token_not_found',
+          path: req.path,
+        });
         res
           .status(401)
           .set('WWW-Authenticate', 'Bearer error="invalid_token"')
@@ -184,12 +198,28 @@ export function createOAuthMiddleware(
         revoked: boolean;
       };
 
+      const now = Date.now();
       if (
         data.type !== 'access' ||
         data.revoked ||
         typeof data.expiresAt !== 'number' ||
-        data.expiresAt <= Date.now()
+        data.expiresAt <= now
       ) {
+        const reason =
+          data.type !== 'access'
+            ? 'invalid_token_type'
+            : data.revoked
+              ? 'token_revoked'
+              : 'token_expired';
+        logger.warn('oauth_middleware_unauthorized', {
+          reason,
+          clientId: data.clientId,
+          uid: data.uid,
+          path: req.path,
+          ...(typeof data.expiresAt === 'number' && data.expiresAt <= now
+            ? { expiredAgoMs: now - data.expiresAt }
+            : {}),
+        });
         res
           .status(401)
           .set('WWW-Authenticate', 'Bearer error="invalid_token"')
@@ -202,6 +232,13 @@ export function createOAuthMiddleware(
 
       const scopes = (data.scope || '').split(/\s+/).filter(Boolean);
       if (!scopes.includes(requiredScope)) {
+        logger.warn('oauth_middleware_forbidden', {
+          reason: 'insufficient_scope',
+          clientId: data.clientId,
+          uid: data.uid,
+          requiredScope,
+          path: req.path,
+        });
         res
           .status(403)
           .set(
@@ -221,7 +258,11 @@ export function createOAuthMiddleware(
         scopes,
       };
       next();
-    } catch {
+    } catch (err) {
+      logger.error('oauth_middleware_error', {
+        path: req.path,
+        error: err instanceof Error ? err.message : String(err),
+      });
       res.status(500).json({ error: 'server_error' });
     }
   };
@@ -553,6 +594,10 @@ export function createOAuthRouter(
     const { clientId, clientSecret } = extractClientCredentials(req);
 
     if (!clientId) {
+      logger.warn('oauth_token_client_rejected', {
+        reason: 'missing_client_id',
+        grantType,
+      });
       res.status(401).json({
         error: 'invalid_client',
         error_description: 'Missing client_id',
@@ -562,11 +607,21 @@ export function createOAuthRouter(
 
     const clientSnap = await db.collection('oauthClients').doc(clientId).get();
     if (!clientSnap.exists) {
+      logger.warn('oauth_token_client_rejected', {
+        reason: 'unknown_client',
+        clientId,
+        grantType,
+      });
       res.status(401).json({ error: 'invalid_client' });
       return;
     }
     const client = clientSnap.data() as OAuthClientRecord;
     if (!isClientActive(client)) {
+      logger.warn('oauth_token_client_rejected', {
+        reason: 'inactive_client',
+        clientId,
+        grantType,
+      });
       res.status(401).json({ error: 'invalid_client' });
       return;
     }
@@ -576,6 +631,11 @@ export function createOAuthRouter(
         !clientSecret ||
         !timingSafeEqualStr(sha256Hex(clientSecret), client.secretHash)
       ) {
+        logger.warn('oauth_token_client_rejected', {
+          reason: 'invalid_client_secret',
+          clientId,
+          grantType,
+        });
         res.status(401).json({ error: 'invalid_client' });
         return;
       }
@@ -593,6 +653,11 @@ export function createOAuthRouter(
           : '';
 
       if (!code || !redirectUri) {
+        logger.warn('oauth_token_rejected', {
+          grantType,
+          clientId,
+          reason: 'missing_code_or_redirect_uri',
+        });
         res.status(400).json({ error: 'invalid_request' });
         return;
       }
@@ -609,27 +674,47 @@ export function createOAuthRouter(
         expiresAt: number;
         used: boolean;
       } | null = null;
+      let codeRejectReason: string | null = null;
 
       try {
         codeData = await db.runTransaction(async (tx) => {
           const snap = await tx.get(codeRef);
-          if (!snap.exists) return null;
+          if (!snap.exists) {
+            codeRejectReason = 'code_not_found';
+            return null;
+          }
           const d = snap.data() as NonNullable<typeof codeData>;
-          if (d.used || d.expiresAt <= Date.now()) {
+          if (d.used) {
+            codeRejectReason = 'code_already_used';
+            return null;
+          }
+          if (d.expiresAt <= Date.now()) {
+            codeRejectReason = 'code_expired';
             return null;
           }
           if (d.clientId !== clientId || d.redirectUri !== redirectUri) {
+            codeRejectReason = 'code_client_or_redirect_mismatch';
             return null;
           }
           tx.update(codeRef, { used: true, usedAt: Date.now() });
           return d;
         });
-      } catch {
+      } catch (err) {
+        logger.error('oauth_token_error', {
+          grantType,
+          clientId,
+          error: err instanceof Error ? err.message : String(err),
+        });
         res.status(500).json({ error: 'server_error' });
         return;
       }
 
       if (!codeData) {
+        logger.warn('oauth_token_rejected', {
+          grantType,
+          clientId,
+          reason: codeRejectReason ?? 'invalid_grant',
+        });
         res.status(400).json({
           error: 'invalid_grant',
           error_description: 'Authorization code is invalid, expired, or used',
@@ -646,6 +731,12 @@ export function createOAuthRouter(
             codeData.codeChallenge,
           )
         ) {
+          logger.warn('oauth_token_rejected', {
+            grantType,
+            clientId,
+            uid: codeData.uid,
+            reason: 'pkce_mismatch',
+          });
           res.status(400).json({
             error: 'invalid_grant',
             error_description: 'PKCE code_verifier mismatch',
@@ -654,13 +745,20 @@ export function createOAuthRouter(
         }
       }
 
+      const familyId = generateOpaqueToken(16);
       const tokens = await issueTokenPair(
         db,
         codeData.uid,
         clientId,
         codeData.scope,
-        generateOpaqueToken(16),
+        familyId,
       );
+      logger.info('oauth_token_issued', {
+        grantType,
+        clientId,
+        uid: codeData.uid,
+        familyId,
+      });
       res.json(tokens);
       return;
     }
@@ -671,6 +769,11 @@ export function createOAuthRouter(
           ? body['refresh_token'].trim()
           : '';
       if (!refreshToken) {
+        logger.warn('oauth_token_rejected', {
+          grantType,
+          clientId,
+          reason: 'missing_refresh_token',
+        });
         res.status(400).json({ error: 'invalid_request' });
         return;
       }
@@ -685,25 +788,62 @@ export function createOAuthRouter(
         scope: string;
         expiresAt: number;
         revoked: boolean;
+        revokedReason?: string;
+        rotatedAt?: number;
+        graceUsed?: boolean;
         familyId: string;
       } | null = null;
       let reuseDetectedFamily: string | null = null;
+      let rejectReason: string | null = null;
+      let graceUsedRetry = false;
 
       try {
         tokenDoc = await db.runTransaction(async (tx) => {
+          const now = Date.now();
           const snap = await tx.get(rtRef);
-          if (!snap.exists) return null;
-          const d = snap.data() as NonNullable<typeof tokenDoc>;
-          if (d.type !== 'refresh' || d.clientId !== clientId) return null;
-          if (d.revoked) {
-            reuseDetectedFamily = d.familyId;
+          if (!snap.exists) {
+            rejectReason = 'token_not_found';
             return null;
           }
-          if (d.expiresAt <= Date.now()) return null;
-          tx.update(rtRef, { revoked: true, rotatedAt: Date.now() });
+          const d = snap.data() as NonNullable<typeof tokenDoc>;
+          if (d.type !== 'refresh' || d.clientId !== clientId) {
+            rejectReason = 'invalid_token_type_or_client';
+            return null;
+          }
+          if (d.expiresAt <= now) {
+            rejectReason = 'refresh_token_expired';
+            return null;
+          }
+          if (d.revoked) {
+            // Allow a single retry of a just-rotated refresh token within the grace window
+            // so transient network timeouts on /oauth/token do not revoke the whole family.
+            const withinGrace =
+              d.revokedReason === 'rotated' &&
+              !d.graceUsed &&
+              typeof d.rotatedAt === 'number' &&
+              now - d.rotatedAt <= REFRESH_ROTATION_GRACE_MS;
+            if (withinGrace) {
+              graceUsedRetry = true;
+              tx.update(rtRef, { graceUsed: true, graceUsedAt: now });
+              return d;
+            }
+            reuseDetectedFamily = d.familyId;
+            rejectReason = 'refresh_token_reused';
+            return null;
+          }
+          tx.update(rtRef, {
+            revoked: true,
+            revokedReason: 'rotated',
+            rotatedAt: now,
+          });
           return d;
         });
-      } catch {
+      } catch (err) {
+        logger.error('oauth_token_error', {
+          grantType,
+          clientId,
+          error: err instanceof Error ? err.message : String(err),
+        });
         res.status(500).json({ error: 'server_error' });
         return;
       }
@@ -715,11 +855,26 @@ export function createOAuthRouter(
           .where('familyId', '==', reuseDetectedFamily)
           .get();
         const batch = db.batch();
-        familySnap.forEach((doc) => batch.update(doc.ref, { revoked: true }));
+        familySnap.forEach((doc) =>
+          batch.update(doc.ref, {
+            revoked: true,
+            revokedReason: 'reuse_detected',
+          }),
+        );
         await batch.commit();
+        logger.warn('oauth_refresh_reuse_detected', {
+          clientId,
+          familyId: reuseDetectedFamily,
+          revokedCount: familySnap.size,
+        });
       }
 
       if (!tokenDoc) {
+        logger.warn('oauth_token_rejected', {
+          grantType,
+          clientId,
+          reason: rejectReason ?? 'invalid_grant',
+        });
         res.status(400).json({
           error: 'invalid_grant',
           error_description: 'Refresh token is invalid, expired, or revoked',
@@ -734,10 +889,22 @@ export function createOAuthRouter(
         tokenDoc.scope,
         tokenDoc.familyId,
       );
+      logger.info('oauth_token_issued', {
+        grantType,
+        clientId,
+        uid: tokenDoc.uid,
+        familyId: tokenDoc.familyId,
+        ...(graceUsedRetry ? { graceRetry: true } : {}),
+      });
       res.json(tokens);
       return;
     }
 
+    logger.warn('oauth_token_rejected', {
+      grantType,
+      clientId,
+      reason: 'unsupported_grant_type',
+    });
     res.status(400).json({ error: 'unsupported_grant_type' });
   });
 
@@ -762,10 +929,15 @@ export function createOAuthRouter(
           .where('familyId', '==', data.familyId)
           .get();
         const batch = db.batch();
-        familySnap.forEach((doc) => batch.update(doc.ref, { revoked: true }));
+        familySnap.forEach((doc) =>
+          batch.update(doc.ref, {
+            revoked: true,
+            revokedReason: 'user_revoked',
+          }),
+        );
         await batch.commit();
       } else {
-        await ref.update({ revoked: true });
+        await ref.update({ revoked: true, revokedReason: 'user_revoked' });
       }
     }
 

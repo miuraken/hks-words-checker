@@ -360,7 +360,49 @@ test('full OAuth 2.0 Authorization Code + PKCE + REST API + rotation & revocatio
     };
     assert.notEqual(rotated.refresh_token, tokenData.refresh_token);
 
-    // 7. Revoke rotated token -> must return 401 afterwards
+    // 6b. Grace period: single retry of just-rotated refresh_token succeeds
+    const graceRetryRes = await fetch(`${base}/oauth/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        client_id: 'test-client',
+        client_secret: clientSecret,
+        refresh_token: tokenData.refresh_token,
+      }),
+    });
+    assert.equal(graceRetryRes.status, 200);
+    const graceRotated = (await graceRetryRes.json()) as {
+      access_token: string;
+      refresh_token: string;
+    };
+    assert.notEqual(graceRotated.refresh_token, tokenData.refresh_token);
+    assert.notEqual(graceRotated.refresh_token, rotated.refresh_token);
+
+    const graceMe = await fetch(`${base}/api/v1/me`, {
+      headers: { Authorization: `Bearer ${graceRotated.access_token}` },
+    });
+    assert.equal(graceMe.status, 200);
+
+    // 6c. Second retry of the same old refresh_token triggers reuse detection & revokes family
+    const secondRetryRes = await fetch(`${base}/oauth/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        client_id: 'test-client',
+        client_secret: clientSecret,
+        refresh_token: tokenData.refresh_token,
+      }),
+    });
+    assert.equal(secondRetryRes.status, 400);
+
+    const afterReuseMe = await fetch(`${base}/api/v1/me`, {
+      headers: { Authorization: `Bearer ${graceRotated.access_token}` },
+    });
+    assert.equal(afterReuseMe.status, 401);
+
+    // 7. Revoke rotated token -> must return 401 afterwards, and no grace period on user-revoked refresh token
     const revokeRes = await fetch(`${base}/oauth/revoke`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -372,6 +414,18 @@ test('full OAuth 2.0 Authorization Code + PKCE + REST API + rotation & revocatio
       headers: { Authorization: `Bearer ${rotated.access_token}` },
     });
     assert.equal(afterRevoke.status, 401);
+
+    const afterRevokeRefresh = await fetch(`${base}/oauth/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        client_id: 'test-client',
+        client_secret: clientSecret,
+        refresh_token: rotated.refresh_token,
+      }),
+    });
+    assert.equal(afterRevokeRefresh.status, 400);
   } finally {
     server.close();
   }
